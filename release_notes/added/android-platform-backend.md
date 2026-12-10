@@ -1,0 +1,1 @@
+gpui_platform_android: New experimental Android platform backend, selected by `gpui_platform::current_platform` on Android and rendering through wgpu/CosmicText. Apps are `cdylib`s exporting `android_main` for `android-activity`'s NativeActivity glue; see `crates/gpui_platform_android/examples/android-app`.
