@@ -8,10 +8,10 @@ use super::{
 use anyhow::anyhow;
 use futures::channel::oneshot;
 use gpui::{
-    Action, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem, CursorStyle,
-    DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    Action, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, DummyKeyboardMapper,
+    ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode,
+    Result, Task, ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_renderer_wgpu::{CosmicTextSystem, GpuContext};
 use ndk::configuration::UiModeNight;
@@ -28,7 +28,6 @@ pub(crate) struct AndroidPlatformState {
     pub(super) application: AndroidApplicationState,
     pub(super) dispatcher: Arc<AndroidDispatcher>,
     pub(super) gpu_context: GpuContext,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
 }
@@ -54,13 +53,16 @@ impl AndroidPlatform {
         app: Option<android_activity::AndroidApp>,
         waker: Option<android_activity::AndroidAppWaker>,
     ) -> Self {
-        let dispatcher = Arc::new(AndroidDispatcher::new(waker));
+        let dispatcher = Arc::new(AndroidDispatcher::new(move || {
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+        }));
         let text_system: Arc<dyn PlatformTextSystem> = Arc::new(CosmicTextSystem::new("Roboto"));
         let state = Rc::new(AndroidPlatformState {
             application: AndroidApplicationState::new(app),
             dispatcher: dispatcher.clone(),
             gpu_context: Rc::new(RefCell::new(None)),
-            background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             text_system,
         });
@@ -102,10 +104,6 @@ impl Platform for AndroidPlatform {
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.application.displays_changed.set(callback);
-    }
-
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.0.background_executor.clone()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -150,13 +148,11 @@ impl Platform for AndroidPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        let mut active = None;
-        self.0.application.with_windows(|window| {
-            if active.is_none() {
-                active = Some(window.handle());
-            }
-        });
-        active
+        self.0
+            .application
+            .window()
+            .filter(|window| window.is_active())
+            .map(|window| window.handle())
     }
 
     fn open_window(
@@ -164,6 +160,10 @@ impl Platform for AndroidPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        anyhow::ensure!(
+            self.0.application.window().is_none(),
+            "NativeActivity supports only one window"
+        );
         let window = Box::new(AndroidWindow::new(handle, options, &self.0)?);
         window.register();
         Ok(window)
@@ -173,8 +173,8 @@ impl Platform for AndroidPlatform {
         self.0.window_appearance_from_app()
     }
 
-    fn open_url(&self, url: &str) {
-        log::warn!("open_url is not yet implemented on Android: {url}");
+    fn open_url(&self, _url: &str) {
+        log::warn!("open_url is not yet implemented on Android");
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
@@ -267,7 +267,8 @@ impl Platform for AndroidPlatform {
     }
 
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
-        Ok(self.app_path()?.join(name))
+        crate::paths::auxiliary_path(&self.app_path()?, name)
+            .ok_or_else(|| anyhow!("Expected an auxiliary executable filename"))
     }
 
     fn set_cursor_style(&self, _style: CursorStyle) {}

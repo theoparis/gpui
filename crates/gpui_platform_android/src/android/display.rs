@@ -24,10 +24,7 @@ impl AndroidDisplay {
             return Self::fallback();
         };
         let config = app.config();
-        let scale_factor = config
-            .density()
-            .map(|dpi| (dpi as f32 / 160.0).max(1.0))
-            .unwrap_or(DEFAULT_SCALE_FACTOR);
+        let scale_factor = crate::metrics::scale_factor(config.density());
 
         let (width_dp, height_dp) = if let Some(native_window) = app.native_window() {
             let width = (native_window.width().max(1) as f32) / scale_factor;
@@ -77,13 +74,9 @@ impl PlatformDisplay for AndroidDisplay {
     }
 
     fn uuid(&self) -> Result<Uuid> {
-        let bytes = format!(
-            "android-display-{}-{}-{}",
-            f32::from(self.bounds.size.width) as u32,
-            f32::from(self.bounds.size.height) as u32,
-            (self.scale_factor * 100.0) as u32
-        );
-        Ok(Uuid::new_v5(&Uuid::NAMESPACE_OID, bytes.as_bytes()))
+        // This backend exposes one logical display. Rotation and density
+        // changes must not invalidate persisted display preferences.
+        Ok(Uuid::new_v5(&Uuid::NAMESPACE_OID, b"gpui-android-primary"))
     }
 
     fn bounds(&self) -> Bounds<Pixels> {

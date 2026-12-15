@@ -1,4 +1,3 @@
-use android_activity::AndroidAppWaker;
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
     profiler,
@@ -59,13 +58,13 @@ pub(crate) struct AndroidDispatcher {
     main_sender: PriorityQueueSender<RunnableVariant>,
     main_receiver: Mutex<PriorityQueueReceiver<RunnableVariant>>,
     timers: Arc<TimerQueue>,
-    waker: Mutex<Option<AndroidAppWaker>>,
+    wake_main: Box<dyn Fn() + Send + Sync>,
     main_thread_id: thread::ThreadId,
     _threads: Vec<thread::JoinHandle<()>>,
 }
 
 impl AndroidDispatcher {
-    pub(crate) fn new(waker: Option<AndroidAppWaker>) -> Self {
+    pub(crate) fn new(wake_main: impl Fn() + Send + Sync + 'static) -> Self {
         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
 
@@ -139,36 +138,37 @@ impl AndroidDispatcher {
             main_sender,
             main_receiver: Mutex::new(main_receiver),
             timers,
-            waker: Mutex::new(waker),
+            wake_main: Box::new(wake_main),
             main_thread_id: thread::current().id(),
             _threads: threads,
         }
     }
 
-    pub(crate) fn run_ready_main_tasks(&self) -> bool {
-        let mut ran_any = false;
-        loop {
+    pub(crate) fn run_ready_main_tasks(&self) {
+        // A self-waking future must not monopolize the NativeActivity looper.
+        const MAX_POLLS_PER_TURN: usize = 64;
+        for _ in 0..MAX_POLLS_PER_TURN {
             let runnable = {
                 let mut receiver = self.main_receiver.lock();
                 receiver.try_pop()
             };
             let Ok(Some(runnable)) = runnable else {
-                break;
+                return;
             };
-            ran_any = true;
             let location = runnable.metadata().location;
             let spawned = runnable.metadata().spawned;
             profiler::update_running_task(spawned, location);
             runnable.run();
             profiler::save_task_timing();
         }
-        ran_any
+        // ALooper coalesces wakes, including those for work still in the queue.
+        if !self.main_receiver.lock().is_empty() {
+            self.wake();
+        }
     }
 
     pub(crate) fn wake(&self) {
-        if let Some(waker) = self.waker.lock().as_ref() {
-            waker.wake();
-        }
+        (self.wake_main)();
     }
 }
 
@@ -217,5 +217,37 @@ impl PlatformDispatcher for AndroidDispatcher {
             .name("AndroidRealtime".to_owned())
             .spawn(f)
             .expect("failed to spawn Android realtime thread");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll};
+
+    #[test]
+    fn requeued_work_yields_to_native_events() {
+        let dispatcher = Arc::new(AndroidDispatcher::new(|| {}));
+        let foreground = gpui::ForegroundExecutor::new(dispatcher.clone());
+        let polls = Rc::new(Cell::new(0));
+        let count = polls.clone();
+        foreground
+            .spawn(poll_fn(move |cx| {
+                count.set(count.get() + 1);
+                if count.get() == 1000 {
+                    Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }))
+            .detach();
+        dispatcher.run_ready_main_tasks();
+        assert!((1..1000).contains(&polls.get()));
+        while polls.get() < 1000 {
+            let before = polls.get();
+            dispatcher.run_ready_main_tasks();
+            assert!(polls.get() > before);
+        }
     }
 }

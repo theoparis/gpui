@@ -1,134 +1,97 @@
-//! Conversion from Android NDK / `android-activity` input events to GPUI input events.
+//! Convert NativeActivity input without allocating a batch for each motion event.
 
-use android_activity::input::{
-    InputEvent, KeyAction, KeyEvent, KeyMapChar, Keycode, MetaState, MotionAction, MotionEvent,
+use android_activity::{
+    AndroidApp,
+    input::{InputEvent, KeyAction, KeyMapChar, Keycode, MetaState, MotionAction},
 };
 use gpui::{
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, PlatformInput, Point, TouchEvent,
-    TouchId, TouchPhase, px,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, PlatformInput, TouchEvent, TouchId, TouchPhase,
+    point, px,
 };
+use std::time::{Duration, Instant};
 
-pub(crate) fn convert_input_event(
+fn motion_time(sample_ns: i64) -> Instant {
+    // AMotionEvent_getEventTime uses System.nanoTime's CLOCK_MONOTONIC time base.
+    let mut clock = std::mem::MaybeUninit::uninit();
+    // SAFETY: clock is writable and clock_gettime initializes it on success.
+    let uptime = unsafe {
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, clock.as_mut_ptr()) != 0 {
+            return Instant::now();
+        }
+        clock.assume_init()
+    };
+    crate::input::sample_time(
+        Instant::now(),
+        Duration::new(uptime.tv_sec as u64, uptime.tv_nsec as u32),
+        sample_ns,
+    )
+}
+
+pub(super) fn dispatch_event(
+    app: &AndroidApp,
     event: &InputEvent<'_>,
-    scale_factor: f32,
-    key_character_map: Option<&android_activity::input::KeyCharacterMap>,
-) -> Vec<PlatformInput> {
+    scale: f32,
+    mut send: impl FnMut(PlatformInput) -> bool,
+) -> bool {
     match event {
-        InputEvent::MotionEvent(motion) => convert_motion_event(motion, scale_factor),
-        InputEvent::KeyEvent(key) => convert_key_event(key, key_character_map)
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn convert_motion_event(event: &MotionEvent<'_>, scale_factor: f32) -> Vec<PlatformInput> {
-    let scale = scale_factor.max(1.0);
-    let action = event.action();
-    let pointer_position = |pointer: &android_activity::input::Pointer<'_>| -> Point<Pixels> {
-        Point::new(px(pointer.x() / scale), px(pointer.y() / scale))
-    };
-
-    match action {
-        MotionAction::Down => {
-            let pointer = event.pointer_at_index(0);
-            vec![PlatformInput::Touch(TouchEvent {
-                id: TouchId(pointer.pointer_id() as u64),
-                phase: TouchPhase::Started,
-                position: pointer_position(&pointer),
-                predicted_position: None,
-                force: Some(pointer.pressure().clamp(0.0, 1.0)),
-            })]
-        }
-        MotionAction::PointerDown => {
-            let pointer = event.pointer_at_index(event.pointer_index());
-            vec![PlatformInput::Touch(TouchEvent {
-                id: TouchId(pointer.pointer_id() as u64),
-                phase: TouchPhase::Started,
-                position: pointer_position(&pointer),
-                predicted_position: None,
-                force: Some(pointer.pressure().clamp(0.0, 1.0)),
-            })]
-        }
-        MotionAction::Move => event
-            .pointers()
-            .map(|pointer| {
-                PlatformInput::Touch(TouchEvent {
+        InputEvent::MotionEvent(motion) => {
+            let (phase, index) = match motion.action() {
+                MotionAction::Down => (TouchPhase::Started, Some(0)),
+                MotionAction::PointerDown => (TouchPhase::Started, Some(motion.pointer_index())),
+                MotionAction::Move => (TouchPhase::Moved, None),
+                MotionAction::Up => (TouchPhase::Ended, Some(0)),
+                MotionAction::PointerUp => (TouchPhase::Ended, Some(motion.pointer_index())),
+                MotionAction::Cancel => (TouchPhase::Cancelled, None),
+                _ => return false,
+            };
+            let timestamp = Some(motion_time(motion.event_time()));
+            let mut handled = false;
+            for (i, pointer) in motion.pointers().enumerate() {
+                if index.is_some_and(|index| index != i) {
+                    continue;
+                }
+                let pressure = pointer.pressure();
+                handled |= send(PlatformInput::Touch(TouchEvent {
                     id: TouchId(pointer.pointer_id() as u64),
-                    phase: TouchPhase::Moved,
-                    position: pointer_position(&pointer),
+                    phase,
+                    position: point(px(pointer.x() / scale), px(pointer.y() / scale)),
                     predicted_position: None,
-                    force: Some(pointer.pressure().clamp(0.0, 1.0)),
-                })
-            })
-            .collect(),
-        MotionAction::Up => {
-            let pointer = event.pointer_at_index(0);
-            vec![PlatformInput::Touch(TouchEvent {
-                id: TouchId(pointer.pointer_id() as u64),
-                phase: TouchPhase::Ended,
-                position: pointer_position(&pointer),
-                predicted_position: None,
-                force: Some(pointer.pressure().clamp(0.0, 1.0)),
-            })]
+                    force: pressure.is_finite().then(|| pressure.clamp(0.0, 1.0)),
+                    timestamp,
+                }));
+            }
+            handled
         }
-        MotionAction::PointerUp => {
-            let pointer = event.pointer_at_index(event.pointer_index());
-            vec![PlatformInput::Touch(TouchEvent {
-                id: TouchId(pointer.pointer_id() as u64),
-                phase: TouchPhase::Ended,
-                position: pointer_position(&pointer),
-                predicted_position: None,
-                force: Some(pointer.pressure().clamp(0.0, 1.0)),
-            })]
-        }
-        MotionAction::Cancel => event
-            .pointers()
-            .map(|pointer| {
-                PlatformInput::Touch(TouchEvent {
-                    id: TouchId(pointer.pointer_id() as u64),
-                    phase: TouchPhase::Cancelled,
-                    position: pointer_position(&pointer),
-                    predicted_position: None,
-                    force: Some(pointer.pressure().clamp(0.0, 1.0)),
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn convert_key_event(
-    event: &KeyEvent<'_>,
-    key_character_map: Option<&android_activity::input::KeyCharacterMap>,
-) -> Option<PlatformInput> {
-    let modifiers = convert_modifiers(event.meta_state());
-    let key = keycode_to_gpui_key(event.key_code())?;
-    let key_char = key_character_map
-        .and_then(|map| {
-            map.get(event.key_code(), event.meta_state())
+        InputEvent::KeyEvent(event) => {
+            let Some(key) = keycode_to_gpui_key(event.key_code()) else {
+                return false;
+            };
+            let modifiers = convert_modifiers(event.meta_state());
+            let key_char = match app
+                .device_key_character_map(event.device_id())
                 .ok()
-                .and_then(|ch| match ch {
-                    KeyMapChar::Unicode(c) if !c.is_control() => Some(c.to_string()),
-                    _ => None,
-                })
-        })
-        .or_else(|| default_key_char(event.key_code(), modifiers.shift));
-
-    let keystroke = Keystroke {
-        modifiers,
-        key: key.to_string(),
-        key_char,
-    };
-
-    match event.action() {
-        KeyAction::Down => Some(PlatformInput::KeyDown(KeyDownEvent {
-            keystroke,
-            is_held: event.repeat_count() > 0,
-            prefer_character_input: false,
-        })),
-        KeyAction::Up => Some(PlatformInput::KeyUp(KeyUpEvent { keystroke })),
-        _ => None,
+                .and_then(|map| map.get(event.key_code(), event.meta_state()).ok())
+            {
+                Some(KeyMapChar::Unicode(c)) if !c.is_control() => Some(c.to_string()),
+                Some(_) => None,
+                None => crate::input::fallback_character(key, modifiers.shift),
+            };
+            let keystroke = Keystroke {
+                modifiers,
+                key: key.into(),
+                key_char,
+            };
+            match event.action() {
+                KeyAction::Down => send(PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke,
+                    is_held: event.repeat_count() > 0,
+                    prefer_character_input: false,
+                })),
+                KeyAction::Up => send(PlatformInput::KeyUp(KeyUpEvent { keystroke })),
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -143,328 +106,68 @@ fn convert_modifiers(meta: MetaState) -> Modifiers {
 }
 
 fn keycode_to_gpui_key(keycode: Keycode) -> Option<&'static str> {
-    match keycode {
-        Keycode::A => Some("a"),
-        Keycode::B => Some("b"),
-        Keycode::C => Some("c"),
-        Keycode::D => Some("d"),
-        Keycode::E => Some("e"),
-        Keycode::F => Some("f"),
-        Keycode::G => Some("g"),
-        Keycode::H => Some("h"),
-        Keycode::I => Some("i"),
-        Keycode::J => Some("j"),
-        Keycode::K => Some("k"),
-        Keycode::L => Some("l"),
-        Keycode::M => Some("m"),
-        Keycode::N => Some("n"),
-        Keycode::O => Some("o"),
-        Keycode::P => Some("p"),
-        Keycode::Q => Some("q"),
-        Keycode::R => Some("r"),
-        Keycode::S => Some("s"),
-        Keycode::T => Some("t"),
-        Keycode::U => Some("u"),
-        Keycode::V => Some("v"),
-        Keycode::W => Some("w"),
-        Keycode::X => Some("x"),
-        Keycode::Y => Some("y"),
-        Keycode::Z => Some("z"),
-        Keycode::Keycode0 => Some("0"),
-        Keycode::Keycode1 => Some("1"),
-        Keycode::Keycode2 => Some("2"),
-        Keycode::Keycode3 => Some("3"),
-        Keycode::Keycode4 => Some("4"),
-        Keycode::Keycode5 => Some("5"),
-        Keycode::Keycode6 => Some("6"),
-        Keycode::Keycode7 => Some("7"),
-        Keycode::Keycode8 => Some("8"),
-        Keycode::Keycode9 => Some("9"),
-        Keycode::Enter | Keycode::NumpadEnter => Some("enter"),
-        Keycode::Tab => Some("tab"),
-        Keycode::Space => Some("space"),
-        Keycode::Del => Some("backspace"),
-        Keycode::ForwardDel => Some("delete"),
-        Keycode::Escape | Keycode::Back => Some("escape"),
-        Keycode::DpadUp => Some("up"),
-        Keycode::DpadDown => Some("down"),
-        Keycode::DpadLeft => Some("left"),
-        Keycode::DpadRight => Some("right"),
-        Keycode::MoveHome => Some("home"),
-        Keycode::MoveEnd => Some("end"),
-        Keycode::PageUp => Some("pageup"),
-        Keycode::PageDown => Some("pagedown"),
-        Keycode::Minus => Some("-"),
-        Keycode::Equals => Some("="),
-        Keycode::LeftBracket => Some("["),
-        Keycode::RightBracket => Some("]"),
-        Keycode::Backslash => Some("\\"),
-        Keycode::Semicolon => Some(";"),
-        Keycode::Apostrophe => Some("'"),
-        Keycode::Comma => Some(","),
-        Keycode::Period => Some("."),
-        Keycode::Slash => Some("/"),
-        Keycode::Grave => Some("`"),
-        _ => None,
-    }
-}
-
-fn default_key_char(keycode: Keycode, shift: bool) -> Option<String> {
-    let ch = match keycode {
-        Keycode::Space => ' ',
-        Keycode::A => {
-            if shift {
-                'A'
-            } else {
-                'a'
-            }
-        }
-        Keycode::B => {
-            if shift {
-                'B'
-            } else {
-                'b'
-            }
-        }
-        Keycode::C => {
-            if shift {
-                'C'
-            } else {
-                'c'
-            }
-        }
-        Keycode::D => {
-            if shift {
-                'D'
-            } else {
-                'd'
-            }
-        }
-        Keycode::E => {
-            if shift {
-                'E'
-            } else {
-                'e'
-            }
-        }
-        Keycode::F => {
-            if shift {
-                'F'
-            } else {
-                'f'
-            }
-        }
-        Keycode::G => {
-            if shift {
-                'G'
-            } else {
-                'g'
-            }
-        }
-        Keycode::H => {
-            if shift {
-                'H'
-            } else {
-                'h'
-            }
-        }
-        Keycode::I => {
-            if shift {
-                'I'
-            } else {
-                'i'
-            }
-        }
-        Keycode::J => {
-            if shift {
-                'J'
-            } else {
-                'j'
-            }
-        }
-        Keycode::K => {
-            if shift {
-                'K'
-            } else {
-                'k'
-            }
-        }
-        Keycode::L => {
-            if shift {
-                'L'
-            } else {
-                'l'
-            }
-        }
-        Keycode::M => {
-            if shift {
-                'M'
-            } else {
-                'm'
-            }
-        }
-        Keycode::N => {
-            if shift {
-                'N'
-            } else {
-                'n'
-            }
-        }
-        Keycode::O => {
-            if shift {
-                'O'
-            } else {
-                'o'
-            }
-        }
-        Keycode::P => {
-            if shift {
-                'P'
-            } else {
-                'p'
-            }
-        }
-        Keycode::Q => {
-            if shift {
-                'Q'
-            } else {
-                'q'
-            }
-        }
-        Keycode::R => {
-            if shift {
-                'R'
-            } else {
-                'r'
-            }
-        }
-        Keycode::S => {
-            if shift {
-                'S'
-            } else {
-                's'
-            }
-        }
-        Keycode::T => {
-            if shift {
-                'T'
-            } else {
-                't'
-            }
-        }
-        Keycode::U => {
-            if shift {
-                'U'
-            } else {
-                'u'
-            }
-        }
-        Keycode::V => {
-            if shift {
-                'V'
-            } else {
-                'v'
-            }
-        }
-        Keycode::W => {
-            if shift {
-                'W'
-            } else {
-                'w'
-            }
-        }
-        Keycode::X => {
-            if shift {
-                'X'
-            } else {
-                'x'
-            }
-        }
-        Keycode::Y => {
-            if shift {
-                'Y'
-            } else {
-                'y'
-            }
-        }
-        Keycode::Z => {
-            if shift {
-                'Z'
-            } else {
-                'z'
-            }
-        }
-        Keycode::Keycode0 => {
-            if shift {
-                ')'
-            } else {
-                '0'
-            }
-        }
-        Keycode::Keycode1 => {
-            if shift {
-                '!'
-            } else {
-                '1'
-            }
-        }
-        Keycode::Keycode2 => {
-            if shift {
-                '@'
-            } else {
-                '2'
-            }
-        }
-        Keycode::Keycode3 => {
-            if shift {
-                '#'
-            } else {
-                '3'
-            }
-        }
-        Keycode::Keycode4 => {
-            if shift {
-                '$'
-            } else {
-                '4'
-            }
-        }
-        Keycode::Keycode5 => {
-            if shift {
-                '%'
-            } else {
-                '5'
-            }
-        }
-        Keycode::Keycode6 => {
-            if shift {
-                '^'
-            } else {
-                '6'
-            }
-        }
-        Keycode::Keycode7 => {
-            if shift {
-                '&'
-            } else {
-                '7'
-            }
-        }
-        Keycode::Keycode8 => {
-            if shift {
-                '*'
-            } else {
-                '8'
-            }
-        }
-        Keycode::Keycode9 => {
-            if shift {
-                '('
-            } else {
-                '9'
-            }
-        }
+    Some(match keycode {
+        Keycode::A => "a",
+        Keycode::B => "b",
+        Keycode::C => "c",
+        Keycode::D => "d",
+        Keycode::E => "e",
+        Keycode::F => "f",
+        Keycode::G => "g",
+        Keycode::H => "h",
+        Keycode::I => "i",
+        Keycode::J => "j",
+        Keycode::K => "k",
+        Keycode::L => "l",
+        Keycode::M => "m",
+        Keycode::N => "n",
+        Keycode::O => "o",
+        Keycode::P => "p",
+        Keycode::Q => "q",
+        Keycode::R => "r",
+        Keycode::S => "s",
+        Keycode::T => "t",
+        Keycode::U => "u",
+        Keycode::V => "v",
+        Keycode::W => "w",
+        Keycode::X => "x",
+        Keycode::Y => "y",
+        Keycode::Z => "z",
+        Keycode::Keycode0 => "0",
+        Keycode::Keycode1 => "1",
+        Keycode::Keycode2 => "2",
+        Keycode::Keycode3 => "3",
+        Keycode::Keycode4 => "4",
+        Keycode::Keycode5 => "5",
+        Keycode::Keycode6 => "6",
+        Keycode::Keycode7 => "7",
+        Keycode::Keycode8 => "8",
+        Keycode::Keycode9 => "9",
+        Keycode::Enter | Keycode::NumpadEnter => "enter",
+        Keycode::Tab => "tab",
+        Keycode::Space => "space",
+        Keycode::Del => "backspace",
+        Keycode::ForwardDel => "delete",
+        Keycode::Escape | Keycode::Back => "escape",
+        Keycode::DpadUp => "up",
+        Keycode::DpadDown => "down",
+        Keycode::DpadLeft => "left",
+        Keycode::DpadRight => "right",
+        Keycode::MoveHome => "home",
+        Keycode::MoveEnd => "end",
+        Keycode::PageUp => "pageup",
+        Keycode::PageDown => "pagedown",
+        Keycode::Minus => "-",
+        Keycode::Equals => "=",
+        Keycode::LeftBracket => "[",
+        Keycode::RightBracket => "]",
+        Keycode::Backslash => "\\",
+        Keycode::Semicolon => ";",
+        Keycode::Apostrophe => "'",
+        Keycode::Comma => ",",
+        Keycode::Period => ".",
+        Keycode::Slash => "/",
+        Keycode::Grave => "`",
         _ => return None,
-    };
-    Some(ch.to_string())
+    })
 }

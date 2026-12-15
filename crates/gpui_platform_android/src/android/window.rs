@@ -1,8 +1,7 @@
 //! Android Window implementation using `NativeWindow` and `WgpuRenderer`.
 
-use super::{
-    AndroidDisplay, CallbackSlot, dispatcher::AndroidDispatcher, platform::AndroidPlatformState,
-};
+use super::{AndroidDisplay, CallbackSlot, platform::AndroidPlatformState};
+use crate::frame::FrameState;
 use android_activity::AndroidApp;
 use anyhow::anyhow;
 use gpui::{
@@ -15,45 +14,35 @@ use gpui::{
 use gpui_renderer_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{
-    AndroidDisplayHandle, AndroidNdkWindowHandle, DisplayHandle, HandleError, HasDisplayHandle,
-    HasWindowHandle, RawDisplayHandle, RawWindowHandle, WindowHandle,
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 use std::{
     cell::{Cell, RefCell},
-    ptr::NonNull,
     rc::{Rc, Weak},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug)]
 struct RawAndroidWindow(NativeWindow);
 
-// Safety: `NativeWindow` wraps an `ANativeWindow*` with reference counting (`ANativeWindow_acquire`/`release`).
-unsafe impl Send for RawAndroidWindow {}
-unsafe impl Sync for RawAndroidWindow {}
-
 impl HasWindowHandle for RawAndroidWindow {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let ptr = NonNull::new(self.0.ptr().as_ptr().cast()).ok_or(HandleError::Unavailable)?;
-        let handle = AndroidNdkWindowHandle::new(ptr);
-        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::AndroidNdk(handle)) })
+        self.0.window_handle()
     }
 }
 
 impl HasDisplayHandle for RawAndroidWindow {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        Ok(unsafe {
-            DisplayHandle::borrow_raw(RawDisplayHandle::Android(AndroidDisplayHandle::new()))
-        })
+        Ok(DisplayHandle::android())
     }
 }
 
 pub(crate) struct AndroidWindowState {
     handle: AnyWindowHandle,
-    app: Option<AndroidApp>,
-    dispatcher: Arc<AndroidDispatcher>,
+    app: AndroidApp,
     gpu_context: GpuContext,
-    renderer: RefCell<Option<WgpuRenderer>>,
+    renderer: RefCell<WgpuRenderer>,
     native_window: RefCell<Option<NativeWindow>>,
     display: RefCell<AndroidDisplay>,
     scale_factor: Cell<f32>,
@@ -62,8 +51,8 @@ pub(crate) struct AndroidWindowState {
     appearance: Cell<WindowAppearance>,
     active: Cell<bool>,
     visible: Cell<bool>,
-    drew_this_frame: Cell<bool>,
-    input_handler: RefCell<Option<PlatformInputHandler>>,
+    frames: RefCell<FrameState>,
+    input_handler: CallbackSlot<PlatformInputHandler>,
     request_frame: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
     input: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
@@ -87,43 +76,41 @@ impl AndroidWindow {
         _options: WindowParams,
         platform: &Rc<AndroidPlatformState>,
     ) -> anyhow::Result<Self> {
-        let app = platform.application.android_app();
-        let display = AndroidDisplay::from_app(app.as_ref());
+        let app = platform
+            .application
+            .android_app()
+            .ok_or_else(|| anyhow!("Android activity is unavailable"))?;
+        let display = AndroidDisplay::from_app(Some(&app));
         let scale_factor = display.scale_factor();
         let bounds = display.bounds();
         let appearance = platform.window_appearance_from_app();
 
-        let native_window = app.as_ref().and_then(|app| app.native_window());
-        let renderer = if let Some(ref native_window) = native_window {
-            Some(Self::create_renderer(&platform.gpu_context, native_window)?)
-        } else {
-            return Err(anyhow!(
-                "Cannot open GPUI Android window before NativeWindow is initialized"
-            ));
-        };
-
-        let insets = app
-            .as_ref()
-            .zip(native_window.as_ref())
-            .map(|(app, nw)| compute_insets(app, nw, scale_factor))
-            .unwrap_or_default();
+        let native_window = app
+            .native_window()
+            .ok_or_else(|| anyhow!("Android native window is unavailable"))?;
+        let renderer = WgpuRenderer::new(
+            platform.gpu_context.clone(),
+            &RawAndroidWindow(native_window.clone()),
+            Self::surface_config(&native_window),
+            None,
+        )?;
+        let insets = compute_insets(&app, &native_window, scale_factor);
 
         let state = Rc::new(AndroidWindowState {
             handle,
             app,
-            dispatcher: platform.dispatcher.clone(),
             gpu_context: platform.gpu_context.clone(),
             renderer: RefCell::new(renderer),
-            native_window: RefCell::new(native_window),
+            native_window: RefCell::new(Some(native_window)),
             display: RefCell::new(display),
             scale_factor: Cell::new(scale_factor),
             bounds: Cell::new(bounds),
             insets: RefCell::new(insets),
             appearance: Cell::new(appearance),
-            active: Cell::new(true),
-            visible: Cell::new(true),
-            drew_this_frame: Cell::new(false),
-            input_handler: RefCell::new(None),
+            active: Cell::new(platform.application.lifecycle.get().active()),
+            visible: Cell::new(platform.application.lifecycle.get().visible),
+            frames: RefCell::new(FrameState::default()),
+            input_handler: CallbackSlot::default(),
             request_frame: CallbackSlot::default(),
             input: CallbackSlot::default(),
             active_status_change: CallbackSlot::default(),
@@ -142,25 +129,22 @@ impl AndroidWindow {
         Ok(Self(state))
     }
 
-    fn create_renderer(
-        gpu_context: &GpuContext,
-        native_window: &NativeWindow,
-    ) -> anyhow::Result<WgpuRenderer> {
-        let raw_window = RawAndroidWindow(native_window.clone());
-        let config = WgpuSurfaceConfig {
+    fn surface_config(native_window: &NativeWindow) -> WgpuSurfaceConfig {
+        WgpuSurfaceConfig {
             size: size(
                 DevicePixels(native_window.width().max(1)),
                 DevicePixels(native_window.height().max(1)),
             ),
             transparent: false,
-            preferred_present_mode: Some(gpui_renderer_wgpu::wgpu::PresentMode::Mailbox),
-        };
-        WgpuRenderer::new(gpu_context.clone(), &raw_window, config, None)
+            // FIFO is supported even when a replacement surface lacks Mailbox.
+            preferred_present_mode: None,
+        }
     }
 
     pub(crate) fn register(&self) {
         if let Some(platform) = self.0.platform.upgrade() {
             platform.application.register_window(&self.0);
+            self.0.redraw();
         }
     }
 }
@@ -168,13 +152,12 @@ impl AndroidWindow {
 impl Drop for AndroidWindow {
     fn drop(&mut self) {
         if let Some(platform) = self.0.platform.upgrade() {
-            platform.application.unregister_window(&self.0);
+            platform.application.unregister_window();
         }
         if let Some(callback) = self.0.close.take() {
             callback();
         }
-        *self.0.renderer.borrow_mut() = None;
-        *self.0.native_window.borrow_mut() = None;
+        self.0.detach_native_window();
     }
 }
 
@@ -184,56 +167,43 @@ impl AndroidWindowState {
     }
 
     pub(crate) fn attach_native_window(&self, native_window: NativeWindow) {
-        let raw_window = RawAndroidWindow(native_window.clone());
-        let width = native_window.width().max(1);
-        let height = native_window.height().max(1);
-        let config = WgpuSurfaceConfig {
-            size: size(DevicePixels(width), DevicePixels(height)),
-            transparent: false,
-            preferred_present_mode: Some(gpui_renderer_wgpu::wgpu::PresentMode::Mailbox),
+        self.detach_native_window();
+        let Some(instance) = self
+            .gpu_context
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.instance.clone())
+        else {
+            log::error!("Cannot attach Android surface without a GPU context");
+            return;
         };
-
-        let mut renderer_ref = self.renderer.borrow_mut();
-        if let Some(renderer) = renderer_ref.as_mut() {
-            let instance = self
-                .gpu_context
-                .borrow()
-                .as_ref()
-                .map(|ctx| ctx.instance.clone());
-            if let Some(instance) = instance {
-                if let Err(err) = renderer.replace_surface(&raw_window, config, &instance) {
-                    log::error!("Failed to replace Android wgpu surface: {err:?}");
-                }
-            }
-        } else {
-            match WgpuRenderer::new(self.gpu_context.clone(), &raw_window, config, None) {
-                Ok(renderer) => *renderer_ref = Some(renderer),
-                Err(err) => log::error!("Failed to create Android wgpu renderer: {err:?}"),
-            }
+        if let Err(err) = self.renderer.borrow_mut().replace_surface(
+            &native_window,
+            AndroidWindow::surface_config(&native_window),
+            &instance,
+        ) {
+            log::error!("Failed to replace Android wgpu surface: {err:?}");
+            return;
         }
-        drop(renderer_ref);
 
         *self.native_window.borrow_mut() = Some(native_window);
         self.update_metrics();
-        self.request_frame_async();
+        self.redraw();
     }
 
     pub(crate) fn detach_native_window(&self) {
-        if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
-            renderer.unconfigure_surface();
-        }
+        self.renderer.borrow_mut().unconfigure_surface();
         *self.native_window.borrow_mut() = None;
     }
 
     pub(crate) fn update_metrics(&self) {
-        let display = AndroidDisplay::from_app(self.app.as_ref());
-        let scale_factor = display.scale_factor();
-        *self.display.borrow_mut() = display;
-        self.scale_factor.set(scale_factor);
-
         let Some(native_window) = self.native_window.borrow().clone() else {
             return;
         };
+        let display = AndroidDisplay::from_app(Some(&self.app));
+        let scale_factor = display.scale_factor();
+        *self.display.borrow_mut() = display;
+        let previous_scale = self.scale_factor.replace(scale_factor);
 
         let physical_width = native_window.width().max(1);
         let physical_height = native_window.height().max(1);
@@ -246,60 +216,80 @@ impl AndroidWindowState {
             size: logical_size,
         };
 
-        if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
-            renderer.update_drawable_size(size(
-                DevicePixels(physical_width),
-                DevicePixels(physical_height),
-            ));
-        }
+        self.renderer.borrow_mut().update_drawable_size(size(
+            DevicePixels(physical_width),
+            DevicePixels(physical_height),
+        ));
 
-        if self.bounds.get() != new_bounds {
+        if self.bounds.get() != new_bounds || previous_scale != scale_factor {
+            self.redraw();
             self.bounds.set(new_bounds);
             self.resize
                 .with(|callback| callback(logical_size, scale_factor));
         }
 
-        if let Some(app) = self.app.as_ref() {
-            let new_insets = compute_insets(app, &native_window, scale_factor);
-            if *self.insets.borrow() != new_insets {
-                *self.insets.borrow_mut() = new_insets.clone();
-                self.insets_changed.with(|callback| callback(new_insets));
-            }
+        let new_insets = compute_insets(&self.app, &native_window, scale_factor);
+        if *self.insets.borrow() != new_insets {
+            *self.insets.borrow_mut() = new_insets.clone();
+            self.insets_changed.with(|callback| callback(new_insets));
         }
     }
 
-    pub(crate) fn did_draw_frame(&self) -> bool {
-        self.drew_this_frame.get() && self.native_window.borrow().is_some()
+    fn drawable(&self) -> bool {
+        self.visible.get() && self.native_window.borrow().is_some()
     }
 
-    pub(crate) fn request_frame(&self) {
-        if self.native_window.borrow().is_none() {
-            return;
+    pub(super) fn is_active(&self) -> bool {
+        self.active.get() && self.drawable()
+    }
+
+    pub(super) fn frame_timeout(&self) -> Option<Duration> {
+        self.frames
+            .borrow()
+            .timeout(Instant::now(), self.drawable())
+    }
+
+    pub(super) fn redraw(&self) {
+        self.frames.borrow_mut().redraw();
+    }
+
+    pub(super) fn request_frame(&self) {
+        let options = self
+            .frames
+            .borrow_mut()
+            .take(Instant::now(), self.drawable());
+        if let Some(options) = options {
+            self.request_frame.with(|callback| callback(options));
         }
-        self.drew_this_frame.set(false);
-        self.request_frame
-            .with(|callback| callback(RequestFrameOptions::default()));
     }
 
-    fn request_frame_async(&self) {
-        self.drew_this_frame.set(true);
-        self.dispatcher.wake();
-    }
-
-    pub(crate) fn deliver_input(&self, input: PlatformInput) -> DispatchEventResult {
+    pub(super) fn deliver_input(&self, input: PlatformInput) -> bool {
         self.input
-            .with(|callback| callback(input))
-            .unwrap_or_default()
+            .with(|callback| {
+                crate::input::dispatch(input, callback, |text| {
+                    self.input_handler
+                        .with(|handler| handler.replace_text_in_range(None, text))
+                        .is_some()
+                })
+            })
+            .unwrap_or(false)
     }
 
     pub(crate) fn notify_active_status_change(&self, active: bool) {
-        self.active.set(active);
+        if self.active.replace(active) == active {
+            return;
+        }
         self.active_status_change.with(|callback| callback(active));
     }
 
     pub(crate) fn notify_visibility_change(&self, visibility: WindowVisibility) {
-        self.visible
-            .set(matches!(visibility, WindowVisibility::Visible));
+        let visible = matches!(visibility, WindowVisibility::Visible);
+        if self.visible.replace(visible) == visible {
+            return;
+        }
+        if visible {
+            self.redraw();
+        }
         self.visibility_change.with(|callback| callback(visibility));
     }
 
@@ -321,24 +311,17 @@ fn compute_insets(
     scale_factor: f32,
 ) -> WindowInsets {
     let rect = app.content_rect();
-    let width = native_window.width().max(1);
-    let height = native_window.height().max(1);
-    let scale = scale_factor.max(1.0);
-
-    // If content_rect hasn't been populated yet (all zeros), insets are zero.
-    if rect.left == 0 && rect.top == 0 && rect.right == 0 && rect.bottom == 0 {
-        return WindowInsets::default();
-    }
-
-    WindowInsets {
-        safe_area: Edges {
-            top: px(rect.top.max(0) as f32 / scale),
-            left: px(rect.left.max(0) as f32 / scale),
-            bottom: px((height - rect.bottom).max(0) as f32 / scale),
-            right: px((width - rect.right).max(0) as f32 / scale),
+    crate::metrics::content_insets(
+        native_window.width().max(1),
+        native_window.height().max(1),
+        Edges {
+            top: rect.top,
+            left: rect.left,
+            bottom: rect.bottom,
+            right: rect.right,
         },
-        ..Default::default()
-    }
+        scale_factor,
+    )
 }
 
 impl HasWindowHandle for AndroidWindow {
@@ -347,18 +330,16 @@ impl HasWindowHandle for AndroidWindow {
         let Some(native_window) = borrow.as_ref() else {
             return Err(HandleError::Unavailable);
         };
-        let ptr =
-            NonNull::new(native_window.ptr().as_ptr().cast()).ok_or(HandleError::Unavailable)?;
-        let handle = AndroidNdkWindowHandle::new(ptr);
-        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::AndroidNdk(handle)) })
+        let raw = native_window.window_handle()?.as_raw();
+        // SAFETY: the window owns the NDK reference. Detachment is confined to
+        // the android_main poll loop, outside synchronous GPUI window updates.
+        Ok(unsafe { WindowHandle::borrow_raw(raw) })
     }
 }
 
 impl HasDisplayHandle for AndroidWindow {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        Ok(unsafe {
-            DisplayHandle::borrow_raw(RawDisplayHandle::Android(AndroidDisplayHandle::new()))
-        })
+        Ok(DisplayHandle::android())
     }
 }
 
@@ -408,17 +389,15 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        *self.0.input_handler.borrow_mut() = Some(input_handler);
+        self.0.input_handler.set(input_handler);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.0.input_handler.borrow_mut().take()
+        self.0.input_handler.take()
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
-        let Some(app) = self.0.app.as_ref() else {
-            return;
-        };
+        let app = &self.0.app;
         match change {
             TextInputStateChange::FocusGained => {
                 app.show_soft_input(false);
@@ -441,11 +420,11 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn activate(&self) {
-        self.0.notify_active_status_change(true);
+        // Only NativeActivity focus events can grant focus.
     }
 
     fn is_active(&self) -> bool {
-        self.0.active.get()
+        self.0.is_active()
     }
 
     fn is_hovered(&self) -> bool {
@@ -490,6 +469,19 @@ impl PlatformWindow for AndroidWindow {
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.request_frame.set(callback);
+    }
+
+    fn schedule_frame(&self) {
+        self.0.frames.borrow_mut().schedule();
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let window = Rc::downgrade(&self.0);
+        Some(Rc::new(move || {
+            if let Some(window) = window.upgrade() {
+                window.frames.borrow_mut().schedule();
+            }
+        }))
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
@@ -544,28 +536,21 @@ impl PlatformWindow for AndroidWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        if let Some(renderer) = self.0.renderer.borrow_mut().as_mut() {
-            if renderer.draw(scene) {
-                self.0.drew_this_frame.set(true);
-            }
+        if self.0.drawable() {
+            let mut renderer = self.0.renderer.borrow_mut();
+            let presented = renderer.draw(scene);
+            self.0
+                .frames
+                .borrow_mut()
+                .presented(presented, renderer.needs_redraw());
         }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.0
-            .renderer
-            .borrow()
-            .as_ref()
-            .expect("Android window renderer not initialized")
-            .sprite_atlas()
-            .clone()
+        self.0.renderer.borrow().sprite_atlas().clone()
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.0
-            .renderer
-            .borrow()
-            .as_ref()
-            .and_then(|renderer| renderer.gpu_specs())
+        self.0.renderer.borrow().gpu_specs()
     }
 }
